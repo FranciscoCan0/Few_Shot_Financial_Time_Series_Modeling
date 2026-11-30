@@ -30,9 +30,13 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
+from project.features import load_config
 from project.vectorization_batching import load_model_config
 
 MODEL_CFG = load_model_config()
+# daily std of the vol-scaled target (features.py: r * vol_target / (sigma * sqrt(252))).
+# The Gaussian head forecasts in units of this so its NLL gradient and PTP inputs are O(1).
+TARGET_SCALE = load_config()["features"]["vol_target"] / np.sqrt(252)
 _s, _t, _l = MODEL_CFG["sequences"], MODEL_CFG["training"], MODEL_CFG["losses"]
 # Table 4: fixed for every architecture
 FIXED = {"lr": _t["learning_rate"], "warmup": _s["warmup_length"],
@@ -206,9 +210,10 @@ class PositionHead(nn.Module):
         if self.loss == "sharpe":
             return {"position": torch.tanh(self.out(h)).squeeze(-1)}
         f = self.forecast(h)
-        if self.loss == "gauss":
+        if self.loss == "gauss":   # forecast in units of TARGET_SCALE, returned in target units
             mu, sigma = f[..., 0], F.softplus(f[..., 1]) + 1e-6
-            out, f = {"mu": mu, "sigma": sigma}, torch.stack([mu, sigma], dim=-1)
+            out = {"mu": TARGET_SCALE * mu, "sigma": TARGET_SCALE * sigma}
+            f = torch.stack([mu, sigma], dim=-1)
         else:
             out = {"quantiles": f}
         out["position"] = torch.tanh(self.ptp(f)).squeeze(-1)
