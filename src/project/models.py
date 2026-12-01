@@ -36,7 +36,8 @@ from project.vectorization_batching import load_model_config
 MODEL_CFG = load_model_config()
 # daily std of the vol-scaled target (features.py: r * vol_target / (sigma * sqrt(252))).
 # The Gaussian head forecasts in units of this so its NLL gradient and PTP inputs are O(1).
-TARGET_SCALE = load_config()["features"]["vol_target"] / np.sqrt(252)
+VOL_TARGET = load_config()["features"]["vol_target"]
+TARGET_SCALE = VOL_TARGET / np.sqrt(252)
 _s, _t, _l = MODEL_CFG["sequences"], MODEL_CFG["training"], MODEL_CFG["losses"]
 # Table 4: fixed for every architecture
 FIXED = {"lr": _t["learning_rate"], "warmup": _s["warmup_length"],
@@ -324,10 +325,22 @@ def _omega(x, warmup, mask):
     return x.reshape(-1, *x.shape[2:])
 
 
-def sharpe_loss(position, target, warmup=FIXED["warmup"], mask=None):
+def sharpe_loss(position, target, warmup=FIXED["warmup"], mask=None, sigma=None, cost=None,
+                lam=0.0):
     """Eq. 8: minus the annualised Sharpe ratio of z_t * (vol-scaled r_{t+1}), pooled over
-    every asset and day in the batch."""
-    r = _omega(position * target, warmup, mask)
+    every asset and day in the batch.
+
+    With lam > 0 (the proposal's Eq. 4, after Lim et al.'s turnover-regularised loss), each
+    return pays lam * c_i * turnover, turnover = sigma_tgt |z_t / sigma_t - z_{t-1} / sigma_{t-1}|
+    (sigma (B, L) the daily ex-ante vol, annualised here; cost (B,) the one-way cost of each
+    target's asset). Turnover stays inside each sequence: with warmup >= 1 every scored day
+    has its z_{t-1}."""
+    r = position * target
+    if lam:
+        lev = position / (sigma * np.sqrt(252))
+        dlev = torch.cat([torch.zeros_like(lev[:, :1]), (lev[:, 1:] - lev[:, :-1]).abs()], 1)
+        r = r - lam * cost.unsqueeze(-1) * VOL_TARGET * dlev
+    r = _omega(r, warmup, mask)
     return -np.sqrt(252) * r.mean() / (r.std() + 1e-9)
 
 
@@ -345,10 +358,12 @@ def quantile_loss(quantiles, target, warmup=FIXED["warmup"], mask=None):
     return torch.maximum(eta * err, (eta - 1) * err).mean()
 
 
-def model_loss(out, target, loss="sharpe", alpha=None, warmup=FIXED["warmup"], mask=None):
+def model_loss(out, target, loss="sharpe", alpha=None, warmup=FIXED["warmup"], mask=None,
+               sigma=None, cost=None, lam=0.0):
     """The training loss for a variant: Sharpe alone, or alpha * forecast loss + Sharpe
-    (Eqs. 21, 23) with alpha = 1 for gauss and 5 for qre unless given."""
-    sharpe = sharpe_loss(out["position"], target, warmup, mask)
+    (Eqs. 21, 23) with alpha = 1 for gauss and 5 for qre unless given. sigma, cost and lam
+    make the Sharpe term cost-aware (see sharpe_loss)."""
+    sharpe = sharpe_loss(out["position"], target, warmup, mask, sigma, cost, lam)
     if loss == "sharpe":
         return sharpe
     if alpha is None:

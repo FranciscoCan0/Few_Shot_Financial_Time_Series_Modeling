@@ -16,7 +16,9 @@ Where things stand:
 - The walk-forward backtest and both dashboards run.
 - Preliminary results for the four main models are in [Preliminary Replication Results](#preliminary-replication-results)
   (reduced training budget; full-budget runs pending).
-- Extensions (`04_extend.py`) haven't been picked yet.
+- Extension: transaction costs (`04_extend.py`). Every model and benchmark is scored net of
+  per-asset costs, cost-aware models (`--tc-lambda`) are trained with a turnover penalty, and
+  a smoothing control is included. The runs are pending.
 
 ## Setup
 
@@ -93,12 +95,18 @@ Use these flags to cut the run down:
 - `--max-steps-per-epoch`
 - `--device cpu|cuda|mps`
 
+`--tc-lambda 1` (or `2`) trains the cost-aware version of a model for the transaction-cost
+extension. Its Sharpe loss pays lambda x the asset's cost on turnover, and the run name
+gets `_tc1` / `_tc2`. Leaving it out (or `0`) gives the paper's cost-blind loss.
+
 A reduced run saves under the same name as the full run of that variant (only `--quick`
 adds a suffix), so running the variant again overwrites it.
 
 Output goes to `results/replication/`:
 
 - metrics and Sharpe by year in `tables/`
+- positions per test day in `tables/<run>_predictions.parquet`, and per validation day in
+  `tables/<run>_val_predictions.parquet` (`04_extend.py` uses these)
 - return and drawdown plots in `figures/`
 - model weights in `models/`
 
@@ -117,7 +125,7 @@ validation loss and which ones made the ensemble. On Windows, `--live` can crash
 the dashboard is reading a progress file at the moment it is replaced, so leave it off for
 long unattended runs.
 
-To run every variant in the paper one after another, use `--all`:
+To run every context variant one after another, use `--all`:
 
 ```bash
 python scripts/03_replicate.py --all --live --device mps
@@ -130,15 +138,112 @@ skipped, so if it stops you can run the same command again and it picks up where
 left off. Only the run that was in progress starts over. When it finishes,
 `results/replication/tables/sweep_summary.csv` lists every run's metrics next to the
 benchmarks'. The other flags (`--seeds`, `--search-iterations`, `--max-steps-per-epoch`,
-...) apply to every run in the sweep. Add `--redo` to rerun finished runs.
+...) apply to every run in the sweep. Add `--redo` to rerun finished runs. `--all` covers
+the cost-blind variants only; the cost-aware runs are listed below.
 
-### 4. Extensions
+#### Running the full study
 
-`scripts/04_extend.py` is a placeholder. The POTENTIAL ideas in it are:
+Everything the results and the extension need, in order. Steps 1-2 above come first.
+Training needs a GPU; the last two commands only read saved predictions.
 
-- extending the backtest to 2024-2025 (data already downloaded through 2025; not yet backtested)
-- adding transaction costs
-- picking the futures by liquidity at the start of the sample
+**Context set: change-point (CPD) regimes up to 21 days, 10 contexts per target** (set in
+`configs/model.json`). We run this one configuration instead of the 15 context
+configurations the `--all` sweep covers (48 runs across the 3 losses), which is more than
+our compute allows. We chose this one because:
+
+- CPD-segmented contexts are the paper's main contribution.
+- It's the cheapest CPD configuration the paper reports. 21-day contexts are much cheaper
+  to train than 63-day ones, and 10 contexts cheaper than 20 or 30. The paper doesn't show
+  63 days doing better overall.
+- It matches our preliminary runs, so new and preliminary results are comparable.
+
+**Paper's training budget** (`configs/model.json` defaults: ensemble of 10 per window, 10
+random hyperparameter draws per member, every training sequence each epoch, up to 100
+epochs; the context set is still the one above):
+
+```bash
+# main models (cost-blind)                                     # variant          -> run name
+python scripts/03_replicate.py --model baseline                # Baseline         -> baseline_sharpe
+python scripts/03_replicate.py                                 # X-Trend          -> xtrend_sharpe_cpd21_c10
+python scripts/03_replicate.py --loss gauss                    # X-Trend-G        -> xtrend_gauss_cpd21_c10
+python scripts/03_replicate.py --loss qre                      # X-Trend-Q        -> xtrend_qre_cpd21_c10
+# cost-aware models (transaction-cost extension)
+python scripts/03_replicate.py --model baseline --tc-lambda 1  # Baseline-TC λ=1  -> baseline_sharpe_tc1
+python scripts/03_replicate.py --model baseline --tc-lambda 2  # Baseline-TC λ=2  -> baseline_sharpe_tc2
+python scripts/03_replicate.py --tc-lambda 1                   # X-Trend-TC λ=1   -> xtrend_sharpe_cpd21_c10_tc1
+python scripts/03_replicate.py --tc-lambda 2                   # X-Trend-TC λ=2   -> xtrend_sharpe_cpd21_c10_tc2
+# tables and figures
+python scripts/04_extend.py
+python scripts/08_results_table.py
+```
+
+**Reduced setting for our compute** (ensemble of 2, 1 hyperparameter draw each, at most 300
+batches per epoch; what the preliminary results used):
+
+```bash
+R="--seeds 2 --search-iterations 1 --max-steps-per-epoch 300"
+# main models (cost-blind)                                        # variant          -> run name
+python scripts/03_replicate.py --model baseline $R                # Baseline         -> baseline_sharpe
+python scripts/03_replicate.py $R                                 # X-Trend          -> xtrend_sharpe_cpd21_c10
+python scripts/03_replicate.py --loss gauss $R                    # X-Trend-G        -> xtrend_gauss_cpd21_c10
+python scripts/03_replicate.py --loss qre $R                      # X-Trend-Q        -> xtrend_qre_cpd21_c10
+# cost-aware models (transaction-cost extension)
+python scripts/03_replicate.py --model baseline --tc-lambda 1 $R  # Baseline-TC λ=1  -> baseline_sharpe_tc1
+python scripts/03_replicate.py --model baseline --tc-lambda 2 $R  # Baseline-TC λ=2  -> baseline_sharpe_tc2
+python scripts/03_replicate.py --tc-lambda 1 $R                   # X-Trend-TC λ=1   -> xtrend_sharpe_cpd21_c10_tc1
+python scripts/03_replicate.py --tc-lambda 2 $R                   # X-Trend-TC λ=2   -> xtrend_sharpe_cpd21_c10_tc2
+# tables and figures
+python scripts/04_extend.py
+python scripts/08_results_table.py --max-steps-per-epoch 300
+```
+
+In zsh, use `${=R}` instead of `$R`. Add `--device cuda` or `--device mps` to pick the GPU,
+and `--live` to watch a run in the dashboard. A reduced run overwrites the full run of
+the same variant, since both save under one name.
+
+### 4. Extension: transaction costs
+
+Do the X-Trend models still beat the Baseline and Long/TSMOM/MACD once every strategy pays
+realistic trading costs? This follows our project proposal.
+
+- **Costs.** Each asset pays a one-way cost on turnover sigma_tgt |z_t/sigma_t -
+  z_{t-1}/sigma_{t-1}|, so trading comes both from changing views and from volatility
+  targeting. The base costs are set by asset class in `configs/model.json` (`costs.tiers`):
+  1 bp for equity indices and government bonds, 2 for FX, 3 for energy and metals, 5 for
+  agriculture and livestock, and 10 for thin markets. They are assumptions (WRDS has no
+  bid-ask data).
+- **Cost-aware models** (`03_replicate.py --tc-lambda 1|2`). The Sharpe loss is computed on
+  returns net of lambda x cost x turnover, following Lim, Zohren & Roberts (2019), and early
+  stopping uses the same net loss. Runs: Baseline-TC and X-Trend-TC at lambda 1 and 2.
+- **Smoothing control.** Each cost-blind model trades the same signal more slowly:
+  z^s_t = (1 - kappa) z^s_{t-1} + kappa z_t, with kappa picked per window on the validation
+  slice's net Sharpe at base costs.
+- **Scoring.** Every model and benchmark pays the same costs. Scenarios: 0.5x, 1x and 2x the
+  base costs; uniform 1, 2, 5 and 10 bp; and base costs doubled before 2005. Periods:
+  1995-2023, 2013-2023 and 2018-2023.
+
+```bash
+python scripts/04_extend.py                  # after the runs in "Running the full study"
+python scripts/04_extend.py --suffix _quick  # on --quick runs, to test the pipeline
+```
+
+Runs that haven't finished are skipped. Writes to `results/extension/`:
+
+- `tables/net_comparison.csv` / `.md`: the headline table at base costs (gross and net
+  Sharpe, return, drawdown, turnover, cost drag, break-even costs), each X-Trend model next to
+  the Baseline in the same form (cost-blind, cost-aware, smoothed). It also shows each
+  model's share of days long and position std. The script prints a warning for any model
+  that has collapsed to a fixed position (long or short on ~every day, or almost no
+  variation), which makes it the Long benchmark or its mirror.
+- `tables/cost_grid.csv`: every strategy x cost scenario x period
+- `tables/break_even.csv`: the cost at which net Sharpe falls to 0, overall and by asset class
+- `tables/smoothing_kappa.csv`: the kappa picked in each window
+- `figures/sharpe_vs_cost.png`: net Sharpe against a uniform cost, 0-10 bp
+- `figures/net_returns.png`: cumulative net returns at base costs
+
+Other extension ideas, not implemented: extending the backtest to 2024-2025 (data is
+already downloaded through 2025), and picking the futures by liquidity at the start of
+the sample.
 
 ### 5. Watch one model train (Preliminary test run for model training)
 

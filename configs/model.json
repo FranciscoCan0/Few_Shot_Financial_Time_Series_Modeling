@@ -54,6 +54,20 @@
     "transaction_cost": 0
   },
 
+  "costs": {
+    "tiers": {
+      "equity":        {"bp": 1,  "tickers": ["ES", "SP", "SC", "NQ", "RTY", "MD", "NK", "CAC", "FTSE", "SX5E", "SX5P"]},
+      "bonds":         {"bp": 1,  "tickers": ["ZF", "ZN", "ZB", "BUND", "BOBL"]},
+      "fx":            {"bp": 2,  "tickers": ["6E", "6J", "6B", "6C", "6S", "6A", "DX", "6M"]},
+      "energy_metals": {"bp": 3,  "tickers": ["CL", "HO", "NG", "GC", "SI", "HG", "PL", "PA", "GSCI"]},
+      "ags":           {"bp": 5,  "tickers": ["ZC", "ZW", "KE", "ZL", "SB", "KC", "CC", "LE", "GF", "HE"]},
+      "thin":          {"bp": 10, "tickers": ["ZO", "ZR", "NR", "OJ", "DC", "LBS"]}
+    },
+    "pre_2005_multiplier": 2,
+    "train_lambda": 0,
+    "train_multiplier": 1
+  },
+
   "zero_shot": {
     "enabled": false,
     "n_test_assets": 20,

@@ -20,11 +20,21 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ROOT / "results" / "replication" / "tables"
 
+def _context_tag():
+    """The context part of the run names, as 03_replicate.run_name builds it from
+    configs/model.json (e.g. cpd21_c20)."""
+    c = json.loads((ROOT / "configs" / "model.json").read_text())["context"]
+    length = "" if c["method"] == "time_equivalent" else c["length"]
+    return f"{c['method']}{length}_c{c['size']}"
+
+
+CTX = _context_tag()
+
 MODELS = [  # (run name, label, loss)
     ("baseline_sharpe", "Baseline (no context)", "Sharpe"),
-    ("xtrend_sharpe_cpd21_c10", "X-Trend", "Sharpe"),
-    ("xtrend_gauss_cpd21_c10", "X-Trend-G", "Gaussian NLL + Sharpe"),
-    ("xtrend_qre_cpd21_c10", "X-Trend-Q", "Quantile + Sharpe"),
+    (f"xtrend_sharpe_{CTX}", "X-Trend", "Sharpe"),
+    (f"xtrend_gauss_{CTX}", "X-Trend-G", "Gaussian NLL + Sharpe"),
+    (f"xtrend_qre_{CTX}", "X-Trend-Q", "Quantile + Sharpe"),
 ]
 BENCHMARKS = [("long", "Long"), ("tsmom", "TSMOM"), ("macd", "MACD")]
 HPARAMS = ["hidden_size", "dropout", "batch_size", "max_grad_norm"]

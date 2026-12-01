@@ -43,18 +43,83 @@ def benchmark_positions(arrays, rows):
     })
 
 
-def portfolio_returns(pos, column="position", cost=0.0, vol_target=0.15):
-    """Daily portfolio return, earned on next_date (Eq. 2): the equal-weighted average over
-    the assets trading that day of z_t * sigma_tgt / sigma_t * r_{t+1}, minus the turnover
-    cost C * sigma_tgt * |z_t / sigma_t - z_{t-1} / sigma_{t-1}| (sigma annualised) when
-    cost > 0. The paper uses cost = 0."""
+def asset_costs(mcfg, multiplier=1.0):
+    """ticker -> one-way cost as a fraction of notional: the costs.tiers bp in model.json
+    (the proposal's Table 1) / 1e4, times `multiplier` (0.5, 1, 2 for the robustness grid)."""
+    return pd.Series({t: tier["bp"] * multiplier / 1e4
+                      for tier in mcfg["costs"]["tiers"].values() for t in tier["tickers"]})
+
+
+def asset_tiers(mcfg):
+    """ticker -> cost tier name (equity, bonds, fx, energy_metals, ags, thin)."""
+    return pd.Series({t: name for name, tier in mcfg["costs"]["tiers"].items()
+                      for t in tier["tickers"]})
+
+
+def turnover(pos, column="position", vol_target=0.15):
+    """Turnover per row (proposal Eq. 3): sigma_tgt * |z_t / sigma_t - z_{t-1} / sigma_{t-1}|
+    with sigma annualised; a ticker's first row pays for opening its position. Index
+    aligned with `pos`."""
     p = pos.sort_values(["ticker", "date"])
-    ret = p[column] * p["target"]
-    if cost:
-        lev = p[column] / (p["sigma"] * np.sqrt(252))
-        turnover = lev.groupby(p["ticker"]).diff().abs().fillna(lev.abs())
-        ret = ret - cost * vol_target * turnover
-    return ret.groupby(p["next_date"]).mean().rename(column).sort_index()
+    lev = p[column] / (p["sigma"] * np.sqrt(252))
+    return vol_target * lev.groupby(p["ticker"]).diff().abs().fillna(lev.abs())
+
+
+def daily_costs(pos, column="position", cost=0.0, vol_target=0.15, pre_2005_multiplier=1.0):
+    """Daily portfolio cost, earned on next_date: the equal-weighted average over the assets
+    trading that day of c_i * turnover (Eq. 5). `cost` is one number for every asset or a
+    Series ticker -> cost (asset_costs); trades dated before 2005 pay pre_2005_multiplier x."""
+    p = pos.sort_values(["ticker", "date"])
+    if isinstance(cost, pd.Series):
+        c = p["ticker"].map(cost)
+        if c.isna().any():
+            raise ValueError(f"no cost for tickers {sorted(p['ticker'][c.isna()].unique())}")
+    else:
+        c = pd.Series(float(cost), index=p.index)
+    if pre_2005_multiplier != 1:
+        c = c.where(p["date"] >= pd.Timestamp("2005-01-01"), c * pre_2005_multiplier)
+    return (c * turnover(p, column, vol_target)).groupby(p["next_date"]).mean().sort_index()
+
+
+def portfolio_returns(pos, column="position", cost=0.0, vol_target=0.15,
+                      pre_2005_multiplier=1.0):
+    """Daily portfolio return, earned on next_date (Eq. 2 / proposal Eq. 5): the
+    equal-weighted average over the assets trading that day of z_t * sigma_tgt / sigma_t *
+    r_{t+1}, minus daily_costs when cost is not 0. The paper uses cost = 0."""
+    p = pos.sort_values(["ticker", "date"])
+    ret = (p[column] * p["target"]).groupby(p["next_date"]).mean().sort_index()
+    if np.any(np.asarray(cost) != 0):
+        ret = ret - daily_costs(p, column, cost, vol_target, pre_2005_multiplier)
+    return ret.rename(column)
+
+
+def cost_drag(gross, costs, vol_target=0.15):
+    """Annual return lost to costs, at the leverage that gives the gross strategy
+    `vol_target` volatility (the scale every table reports returns at)."""
+    scale = vol_target / (gross.std() * np.sqrt(252))
+    return costs.reindex(gross.index, fill_value=0).mean() * 252 * scale
+
+
+def break_even(gross, costs, other_gross=None, other_costs=None, hi=1e3):
+    """The multiplier k on `costs` at which the net Sharpe of gross - k * costs falls to 0,
+    or to the net Sharpe of other_gross - k * other_costs (e.g. TSMOM paying the same cost
+    table) when given. 0 if it is already below at k = 0, NaN if it stays above up to `hi`."""
+    from scipy.optimize import brentq
+
+    def sharpe(d):
+        return d.mean() / d.std()
+
+    def gap(k):
+        s = sharpe(gross - k * costs.reindex(gross.index, fill_value=0))
+        if other_gross is None:
+            return s
+        return s - sharpe(other_gross - k * other_costs.reindex(other_gross.index,
+                                                                 fill_value=0))
+    if gap(0) <= 0:
+        return 0.0
+    if gap(hi) > 0:
+        return np.nan
+    return brentq(gap, 0, hi)
 
 
 def rescale(daily, vol_target=0.15):

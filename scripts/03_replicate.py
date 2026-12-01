@@ -24,6 +24,8 @@ end, tables/sweep_summary.csv has every run's metrics next to the benchmarks'.
 
 Writes to results/replication/:
   tables/<run>_predictions.parquet   ensemble positions (and forecasts) per test day
+  tables/<run>_val_predictions.parquet  the same on each window's validation slice
+                                     (04_extend.py picks the smoothing kappa on it)
   tables/<run>_training_log.csv      every model trained: settings, val loss, epochs
   tables/<run>_metrics.csv           Sharpe, return, vol, max drawdown vs benchmarks
   tables/<run>_sharpe_by_year.csv    Sharpe ratio per calendar year vs benchmarks
@@ -70,6 +72,8 @@ def run_name(model, loss, quick, mcfg):
         c = mcfg["context"]
         length = "" if c["method"] == "time_equivalent" else c["length"]
         name = f"xtrend_{loss}_{c['method']}{length}_c{c['size']}"
+    if mcfg["costs"]["train_lambda"]:
+        name += f"_tc{mcfg['costs']['train_lambda']:g}"
     if mcfg["zero_shot"]["enabled"]:
         name += "_zeroshot"
     return name + ("_quick" if quick else "")
@@ -151,7 +155,7 @@ def replicate(args, model, loss, mcfg, cfg, arrays, device):
     live = (Live(name, [str(windows[i]["test_start"])[:4] for i in chosen], device, args)
             if args.live else None)
 
-    preds, logs = [], []
+    preds, val_preds, logs = [], [], []
     try:
         for i in chosen:
             w = windows[i]
@@ -172,6 +176,7 @@ def replicate(args, model, loss, mcfg, cfg, arrays, device):
             if live:
                 live.status(f"test {live.year}: trading the test period", force=True)
             preds.append(T.predict(ensemble, arrays, w, mcfg, cfg, device))
+            val_preds.append(T.predict(ensemble, arrays, w, mcfg, cfg, device, split="val"))
             logs.append(log)
             if live:
                 live.window_done(preds)
@@ -187,6 +192,8 @@ def replicate(args, model, loss, mcfg, cfg, arrays, device):
 
     pred = pd.concat(preds, ignore_index=True)
     pred.to_parquet(OUT / "tables" / f"{name}_predictions.parquet")
+    pd.concat(val_preds, ignore_index=True).to_parquet(
+        OUT / "tables" / f"{name}_val_predictions.parquet")
     pd.concat(logs).to_csv(OUT / "tables" / f"{name}_training_log.csv", index=False)
 
     bench = E.benchmark_positions(arrays, pred["row"].to_numpy())
@@ -240,6 +247,10 @@ def main():
     parser.add_argument("--max-epochs", type=int, help="override training.max_epochs")
     parser.add_argument("--max-steps-per-epoch", type=int,
                         help="cap batches per epoch (default: every training sequence)")
+    parser.add_argument("--tc-lambda", type=float,
+                        help="override costs.train_lambda: weight of the turnover cost in the "
+                             "Sharpe loss (0: the paper's cost-blind loss; 1, 2: the "
+                             "proposal's TC models, run names get _tc1 / _tc2)")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda or mps")
     parser.add_argument("--quick", action="store_true",
                         help="smoke test: 1 seed, 1 setting, 2 epochs of 20 batches, "
@@ -262,6 +273,8 @@ def main():
     mcfg = copy.deepcopy(V.load_model_config(data_cfg=cfg))
     if args.max_epochs:
         mcfg["training"]["max_epochs"] = args.max_epochs
+    if args.tc_lambda is not None:
+        mcfg["costs"]["train_lambda"] = args.tc_lambda
     arrays = V.load_arrays(cfg, mcfg)
     device = T.pick_device(args.device)
 

@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from project import evaluation as E
 from project import models as M
 from project import vectorization_batching as V
 
@@ -38,27 +39,50 @@ def _forward(model, t, zero_shot_target=False):
                  t["context_mask"], t["context_ticker_id"], context_y=t["context_y"])
 
 
+def train_costs(mcfg, arrays, device):
+    """(one-way cost per ticker_id as a tensor, lambda) for the cost-aware Sharpe loss:
+    costs.tiers x costs.train_multiplier, weighted by costs.train_lambda. (None, 0) when
+    train_lambda is 0, the paper's cost-blind loss."""
+    c = mcfg["costs"]
+    if not c["train_lambda"]:
+        return None, 0.0
+    per = E.asset_costs(mcfg, c["train_multiplier"]).reindex(arrays["tickers"]).to_numpy()
+    return torch.tensor(per, dtype=torch.float32, device=device), float(c["train_lambda"])
+
+
+def _cost_kwargs(sigma, ticker_id, costs):
+    """The cost arguments of models.model_loss for one batch (none when lambda is 0)."""
+    table, lam = costs
+    if not lam:
+        return {}
+    return {"sigma": sigma, "cost": table.to(ticker_id.device)[ticker_id], "lam": lam}
+
+
 @torch.no_grad()
-def evaluate(model, batcher, loss, batch_size, device, seed=0):
+def evaluate(model, batcher, loss, batch_size, device, seed=0, costs=(None, 0.0)):
     """(loss, Sharpe ratio of the positions) over a whole split, pooled over every scored
     day (the Sharpe loss is not an average of per-batch values). The same seed draws the
-    same contexts every time."""
+    same contexts every time. `costs` (from train_costs) makes the loss cost-aware; the
+    Sharpe ratio is always before costs."""
     model.eval()
-    outs, ys, masks = [], [], []
+    outs, ys, masks, sigmas, tids = [], [], [], [], []
     for b in batcher.batches(batch_size, np.random.default_rng(seed), shuffle=False):
         t = V.as_torch(b, device)
         outs.append({k: v.cpu() for k, v in _forward(model, t).items() if k != "attention"})
         ys.append(t["y"].cpu())
         masks.append(t["score_mask"].cpu())
+        sigmas.append(t["sigma"].cpu())
+        tids.append(t["ticker_id"].cpu())
     out = {k: torch.cat([o[k] for o in outs]) for k in outs[0]}
     y, mask = torch.cat(ys), torch.cat(masks)
-    return (M.model_loss(out, y, loss=loss, mask=mask).item(),
+    kw = _cost_kwargs(torch.cat(sigmas), torch.cat(tids), costs)
+    return (M.model_loss(out, y, loss=loss, mask=mask, **kw).item(),
             -M.sharpe_loss(out["position"], y, mask=mask).item())
 
 
-def evaluate_loss(model, batcher, loss, batch_size, device, seed=0):
+def evaluate_loss(model, batcher, loss, batch_size, device, seed=0, costs=(None, 0.0)):
     """The loss over a whole split (see evaluate)."""
-    return evaluate(model, batcher, loss, batch_size, device, seed)[0]
+    return evaluate(model, batcher, loss, batch_size, device, seed, costs)[0]
 
 
 def train_one(arrays, train, val, mcfg, kind, loss, hp, seed, device,
@@ -79,6 +103,7 @@ def train_one(arrays, train, val, mcfg, kind, loss, hp, seed, device,
                           context=CONTEXT_ATTENTION[mcfg["context"]["method"]],
                           hidden=hp["hidden_size"], dropout=hp["dropout"]).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=t["learning_rate"])
+    costs = train_costs(mcfg, arrays, device)
 
     best, best_state, wait, history = np.inf, None, 0, []
     for epoch in range(t["max_epochs"]):
@@ -89,14 +114,15 @@ def train_one(arrays, train, val, mcfg, kind, loss, hp, seed, device,
                 break
             tb = V.as_torch(b, device)
             batch_loss = M.model_loss(_forward(model, tb), tb["y"], loss=loss,
-                                      mask=tb["score_mask"])
+                                      mask=tb["score_mask"],
+                                      **_cost_kwargs(tb["sigma"], tb["ticker_id"], costs))
             opt.zero_grad()
             batch_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), hp["max_grad_norm"])
             opt.step()
             losses.append(batch_loss.detach())
 
-        v, sharpe = evaluate(model, val, loss, hp["batch_size"], device, seed)
+        v, sharpe = evaluate(model, val, loss, hp["batch_size"], device, seed, costs)
         history.append(v)
         if on_epoch:
             on_epoch(epoch=epoch + 1, train_loss=torch.stack(losses).mean().item(),
@@ -151,15 +177,19 @@ def train_window(arrays, window, mcfg, cfg, kind, loss, device, n_seeds=None,
 
 
 @torch.no_grad()
-def predict(ensemble, arrays, window, mcfg, cfg, device, batch_size=256):
-    """Ensemble-averaged positions (and forecasts) for every scored day of the test period.
+def predict(ensemble, arrays, window, mcfg, cfg, device, batch_size=256, split="test"):
+    """Ensemble-averaged positions (and forecasts) for every scored day of the test period,
+    or of the validation slice with split="val" (used to pick the smoothing control's kappa).
 
     Returns one row per (ticker, date): position, the forecast columns of the variant
     (mu and sigma_forecast, or q_0 ... q_12), and target, next_ret, sigma, next_date. The
     contexts are drawn once per batch and shared by every model in the ensemble.
     Zero-shot test targets get no ticker embedding (Section 3.4).
     """
-    test = V.Batcher(arrays, window, "test", mcfg, cfg)
+    if split == "val":   # tile like test (train_stride 1 would score each day many times)
+        mcfg = copy.deepcopy(mcfg)
+        mcfg["sequences"]["train_stride"] = mcfg["sequences"]["test_stride"]
+    test = V.Batcher(arrays, window, split, mcfg, cfg)
     zero_shot = mcfg["zero_shot"]["enabled"]
     rng = np.random.default_rng(mcfg["training"]["seed"])
     for m in ensemble:

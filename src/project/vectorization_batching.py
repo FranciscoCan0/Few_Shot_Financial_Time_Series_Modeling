@@ -27,7 +27,7 @@ from project.data import ROOT, _is_int, bad_config
 
 MODEL_CONFIG_PATH = ROOT / "configs" / "model.json"
 REQUIRED_KEYS = ["arrays_path", "sequences", "context", "architecture", "training",
-                 "search_space", "losses", "backtest", "zero_shot"]
+                 "search_space", "losses", "backtest", "costs", "zero_shot"]
 CONTEXT_METHODS = ["final_hidden", "time_equivalent", "cpd"]
 SPLITS = ["train", "val", "test"]
 
@@ -120,7 +120,20 @@ def validate_model_config(mcfg, cfg):
     if not _is_int(b.get("test_years")) or b["test_years"] < 1:
         errors.append("backtest.test_years must be a positive integer")
 
-    z, universe = mcfg["zero_shot"], set(cfg["universe"])
+    tc, universe = mcfg["costs"], set(cfg["universe"])
+    tiered = [t for tier in tc.get("tiers", {}).values() for t in tier.get("tickers", [])]
+    if any(not _num(tier.get("bp")) or tier["bp"] < 0 for tier in tc.get("tiers", {}).values()):
+        errors.append("costs.tiers.<tier>.bp must be a non-negative number")
+    if len(tiered) != len(set(tiered)):
+        errors.append("costs.tiers: a ticker is listed in more than one tier")
+    if set(tiered) != universe:
+        errors.append(f"costs.tiers must cover the universe exactly: missing "
+                      f"{sorted(universe - set(tiered))}, unknown {sorted(set(tiered) - universe)}")
+    for k in ["pre_2005_multiplier", "train_lambda", "train_multiplier"]:
+        if not _num(tc.get(k)) or tc[k] < 0:
+            errors.append(f"costs.{k} must be a non-negative number, got {tc.get(k)!r}")
+
+    z = mcfg["zero_shot"]
     if not isinstance(z.get("enabled"), bool):
         errors.append("zero_shot.enabled must be true or false")
     if not _is_int(z.get("n_test_assets")) or not 1 <= z["n_test_assets"] < len(universe):
