@@ -61,8 +61,10 @@ from project import vectorization_batching as V
 from project.data import ROOT
 
 OUT = ROOT / "results" / "replication"
-# reporting periods besides the whole sample (the paper also reports 2018-2023)
-PERIODS = {"2018-2023": ("2018-01-01", None)}
+# reporting periods besides the whole sample: the paper's backtest (1995-2023) and its
+# 2018-2023 headline, 2013-2023, and 2024-2025, data the paper did not have
+PERIODS = {"1995-2023": ("1995-01-01", "2023-12-31"), "2013-2023": ("2013-01-01", "2023-12-31"),
+           "2018-2023": ("2018-01-01", "2023-12-31"), "2024-2025": ("2024-01-01", "2025-12-31")}
 
 
 def run_name(model, loss, quick, mcfg):

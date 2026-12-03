@@ -32,13 +32,13 @@ Set-Location -Path $PSScriptRoot
 
 # --- the 8 variants, in run order (lambda=1 first). Last = first to drop. ---------------
 $Variants = @(
-    @{ Name = "xtrend_sharpe_cpd21_c10_tc1"; Args = "--tc-lambda 1" },                 # X-Trend-TC  l=1
+    @{ Name = "xtrend_sharpe_cpd21_c20_tc1"; Args = "--tc-lambda 1" },                 # X-Trend-TC  l=1
     @{ Name = "baseline_sharpe_tc1";         Args = "--model baseline --tc-lambda 1" }, # Baseline-TC l=1
-    @{ Name = "xtrend_sharpe_cpd21_c10";     Args = "" },                               # X-Trend
+    @{ Name = "xtrend_sharpe_cpd21_c20";     Args = "" },                               # X-Trend
     @{ Name = "baseline_sharpe";             Args = "--model baseline" },               # Baseline
-    @{ Name = "xtrend_qre_cpd21_c10";        Args = "--loss qre" },                     # X-Trend-Q
-    @{ Name = "xtrend_gauss_cpd21_c10";      Args = "--loss gauss" },                   # X-Trend-G
-    @{ Name = "xtrend_sharpe_cpd21_c10_tc2"; Args = "--tc-lambda 2" },                 # X-Trend-TC  l=2
+    @{ Name = "xtrend_qre_cpd21_c20";        Args = "--loss qre" },                     # X-Trend-Q
+    @{ Name = "xtrend_gauss_cpd21_c20";      Args = "--loss gauss" },                   # X-Trend-G
+    @{ Name = "xtrend_sharpe_cpd21_c20_tc2"; Args = "--tc-lambda 2" },                 # X-Trend-TC  l=2
     @{ Name = "baseline_sharpe_tc2";         Args = "--model baseline --tc-lambda 2" }  # Baseline-TC l=2
 )
 

@@ -7,7 +7,8 @@ to the Long, TSMOM and MACD benchmarks, plus the settings and kept hyperparamete
 Reads results/replication/tables/<run>_metrics.csv and <run>_training_log.csv written by
 03_replicate.py. Runs that have not finished yet are skipped with a note, so it can be
 run at any time. Writes to results/replication/tables/:
-  main_results.csv / .md     Sharpe 1995-2023 and 2018-2023, return, drawdown, settings
+  main_results.csv / .md     Sharpe 1995-2023, 2013-2023, 2018-2023 and 2024-2025,
+                             return and drawdown 1995-2023, settings
   kept_hyperparameters.csv   the setting of every model kept in each window's ensemble
 --max-steps-per-epoch is not saved in the logs, so pass it here to show it in the table.
 """
@@ -38,6 +39,7 @@ MODELS = [  # (run name, label, loss)
 ]
 BENCHMARKS = [("long", "Long"), ("tsmom", "TSMOM"), ("macd", "MACD")]
 HPARAMS = ["hidden_size", "dropout", "batch_size", "max_grad_norm"]
+PERIODS = ["1995-2023", "2013-2023", "2018-2023", "2024-2025"]   # as in 03_replicate.py
 
 
 def counts(s):
@@ -81,10 +83,9 @@ def main():
             "Loss": loss,
             "Context set": "none" if run.startswith("baseline") else
                            f"CPD regimes, max {c['length']} days, {c['size']} contexts",
-            "Sharpe 1995-2023": m.loc[(name, "all"), "sharpe"],
-            "Sharpe 2018-2023": m.loc[(name, "2018-2023"), "sharpe"],
-            "Annual return": m.loc[(name, "all"), "annual_return"],
-            "Max drawdown": m.loc[(name, "all"), "max_drawdown"],
+            **{f"Sharpe {p}": m.loc[(name, p), "sharpe"] for p in PERIODS},
+            "Annual return": m.loc[(name, "1995-2023"), "annual_return"],
+            "Max drawdown": m.loc[(name, "1995-2023"), "max_drawdown"],
             "Ensemble size": int(log["repeat"].nunique()),
             "Settings tried per member": int(log["setting"].nunique()),
             "Mean epochs": log["epochs"].mean(),
@@ -95,17 +96,16 @@ def main():
 
     for key, label in BENCHMARKS:
         rows.append({"Model": label, "Loss": "-", "Context set": "-",
-                     "Sharpe 1995-2023": bench.loc[(key, "all"), "sharpe"],
-                     "Sharpe 2018-2023": bench.loc[(key, "2018-2023"), "sharpe"],
-                     "Annual return": bench.loc[(key, "all"), "annual_return"],
-                     "Max drawdown": bench.loc[(key, "all"), "max_drawdown"]})
+                     **{f"Sharpe {p}": bench.loc[(key, p), "sharpe"] for p in PERIODS},
+                     "Annual return": bench.loc[(key, "1995-2023"), "annual_return"],
+                     "Max drawdown": bench.loc[(key, "1995-2023"), "max_drawdown"]})
 
     table = pd.DataFrame(rows)
     table.to_csv(TABLES / "main_results.csv", index=False)
     pd.concat(kept_all).to_csv(TABLES / "kept_hyperparameters.csv", index=False)
 
     show = table.copy()
-    for col in ["Sharpe 1995-2023", "Sharpe 2018-2023"]:
+    for col in [f"Sharpe {p}" for p in PERIODS]:
         show[col] = show[col].map("{:.2f}".format)
     for col in ["Annual return", "Max drawdown"]:
         show[col] = show[col].map("{:.1%}".format)
@@ -114,11 +114,12 @@ def main():
     for col in ["Ensemble size", "Settings tried per member"]:
         show[col] = show[col].map(lambda v: v if v == "-" else int(v))
 
-    main_cols = ["Model", "Loss", "Context set", "Sharpe 1995-2023", "Sharpe 2018-2023",
+    main_cols = ["Model", "Loss", "Context set", *[f"Sharpe {p}" for p in PERIODS],
                  "Annual return", "Max drawdown"]
     hp_cols = ["Model", "Ensemble size", "Settings tried per member", "Mean epochs",
                *[f"Kept {h}" for h in HPARAMS]]
-    notes = (f"Returns scaled to {mcfg['backtest']['vol_target']:.0%} annual volatility, "
+    notes = (f"Returns scaled to {mcfg['backtest']['vol_target']:.0%} annual volatility; annual "
+             f"return and max drawdown over 1995-2023; "
              f"transaction cost {mcfg['backtest']['transaction_cost']}. Expanding windows: "
              f"train from {mcfg['backtest']['train_start'][:4]}, test in "
              f"{mcfg['backtest']['test_years']}-year blocks from "

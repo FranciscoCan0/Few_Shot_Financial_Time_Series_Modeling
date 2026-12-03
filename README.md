@@ -3,7 +3,9 @@
 Replication of [X-Trend (Wood et al., 2023)](https://arxiv.org/abs/2310.10500): a trend-following model for futures that
 looks at a "context set" of past regimes from other assets before taking a position.
 We use daily front-month prices for 50 futures from WRDS (Datastream), 1990-2025 (49 have
-enough history to use), backtest 1995-2023, and compare against Long, TSMOM and MACD benchmarks.
+enough history to use), backtest 1995-2025, and compare against Long, TSMOM and MACD benchmarks.
+Results are reported for 1995-2023 (the paper's backtest), 2013-2023, 2018-2023 (the
+paper's headline period) and 2024-2025 (data the paper did not have).
 
 Team Members: Cole Pridgen, Francisco Canova, Noah Apteker
 
@@ -51,8 +53,10 @@ Run everything from the repo root. The scripts are numbered in the order you run
 python scripts/01_get_data.py
 ```
 
-Pulls the futures from WRDS and stitches the contracts into back-adjusted series.
-Writes `data/raw/futures_close.parquet`.
+Pulls the futures from WRDS (`start_date` to `end_date` in `configs/data.json`, 1988-2025)
+and stitches the contracts into back-adjusted series. Writes `data/raw/futures_close.parquet`.
+Datastream stopped updating soybean oil (ZL) on 2025-04-25, so it drops out after that date;
+NR, SC, SP and LBS end earlier, as in the paper's data.
 
 ### 2. Build features, CPD regimes and training arrays
 
@@ -83,7 +87,9 @@ python scripts/03_replicate.py --model baseline              # no context set
 ```
 
 Trains an ensemble on each expanding window (train from 1990, test 1995-2000,
-2000-2005, ..., 2020-2023) and trades the test periods. The full setting is 100 models
+2000-2005, ..., 2020-2025, where the last 5-year window ends on 2024-12-31 and 2025 is a 1-year
+window trained on 1990-2024; `backtest.test_end` in `configs/model.json`)
+and trades the test periods. The full setting is 100 models
 per window, so it needs a GPU.
 
 Use these flags to cut the run down:
@@ -146,16 +152,14 @@ the cost-blind variants only; the cost-aware runs are listed below.
 Everything the results and the extension need, in order. Steps 1-2 above come first.
 Training needs a GPU; the last two commands only read saved predictions.
 
-**Context set: change-point (CPD) regimes up to 21 days, 10 contexts per target** (set in
+**Context set: change-point (CPD) regimes up to 21 days, 20 contexts per target** (set in
 `configs/model.json`). We run this one configuration instead of the 15 context
 configurations the `--all` sweep covers (48 runs across the 3 losses), which is more than
 our compute allows. We chose this one because:
 
 - CPD-segmented contexts are the paper's main contribution.
-- It's the cheapest CPD configuration the paper reports. 21-day contexts are much cheaper
-  to train than 63-day ones, and 10 contexts cheaper than 20 or 30. The paper doesn't show
-  63 days doing better overall.
-- It matches our preliminary runs, so new and preliminary results are comparable.
+- It's the configuration behind the paper's best X-Trend (Sharpe loss) result.
+- 21-day contexts are much cheaper to train than 63-day ones.
 
 **Paper's training budget** (`configs/model.json` defaults: ensemble of 10 per window, 10
 random hyperparameter draws per member, every training sequence each epoch, up to 100
@@ -164,14 +168,14 @@ epochs; the context set is still the one above):
 ```bash
 # main models (cost-blind)                                     # variant          -> run name
 python scripts/03_replicate.py --model baseline                # Baseline         -> baseline_sharpe
-python scripts/03_replicate.py                                 # X-Trend          -> xtrend_sharpe_cpd21_c10
-python scripts/03_replicate.py --loss gauss                    # X-Trend-G        -> xtrend_gauss_cpd21_c10
-python scripts/03_replicate.py --loss qre                      # X-Trend-Q        -> xtrend_qre_cpd21_c10
+python scripts/03_replicate.py                                 # X-Trend          -> xtrend_sharpe_cpd21_c20
+python scripts/03_replicate.py --loss gauss                    # X-Trend-G        -> xtrend_gauss_cpd21_c20
+python scripts/03_replicate.py --loss qre                      # X-Trend-Q        -> xtrend_qre_cpd21_c20
 # cost-aware models (transaction-cost extension)
 python scripts/03_replicate.py --model baseline --tc-lambda 1  # Baseline-TC λ=1  -> baseline_sharpe_tc1
 python scripts/03_replicate.py --model baseline --tc-lambda 2  # Baseline-TC λ=2  -> baseline_sharpe_tc2
-python scripts/03_replicate.py --tc-lambda 1                   # X-Trend-TC λ=1   -> xtrend_sharpe_cpd21_c10_tc1
-python scripts/03_replicate.py --tc-lambda 2                   # X-Trend-TC λ=2   -> xtrend_sharpe_cpd21_c10_tc2
+python scripts/03_replicate.py --tc-lambda 1                   # X-Trend-TC λ=1   -> xtrend_sharpe_cpd21_c20_tc1
+python scripts/03_replicate.py --tc-lambda 2                   # X-Trend-TC λ=2   -> xtrend_sharpe_cpd21_c20_tc2
 # tables and figures
 python scripts/04_extend.py
 python scripts/08_results_table.py
@@ -184,14 +188,14 @@ batches per epoch; what the preliminary results used):
 R="--seeds 2 --search-iterations 1 --max-steps-per-epoch 300"
 # main models (cost-blind)                                        # variant          -> run name
 python scripts/03_replicate.py --model baseline $R                # Baseline         -> baseline_sharpe
-python scripts/03_replicate.py $R                                 # X-Trend          -> xtrend_sharpe_cpd21_c10
-python scripts/03_replicate.py --loss gauss $R                    # X-Trend-G        -> xtrend_gauss_cpd21_c10
-python scripts/03_replicate.py --loss qre $R                      # X-Trend-Q        -> xtrend_qre_cpd21_c10
+python scripts/03_replicate.py $R                                 # X-Trend          -> xtrend_sharpe_cpd21_c20
+python scripts/03_replicate.py --loss gauss $R                    # X-Trend-G        -> xtrend_gauss_cpd21_c20
+python scripts/03_replicate.py --loss qre $R                      # X-Trend-Q        -> xtrend_qre_cpd21_c20
 # cost-aware models (transaction-cost extension)
 python scripts/03_replicate.py --model baseline --tc-lambda 1 $R  # Baseline-TC λ=1  -> baseline_sharpe_tc1
 python scripts/03_replicate.py --model baseline --tc-lambda 2 $R  # Baseline-TC λ=2  -> baseline_sharpe_tc2
-python scripts/03_replicate.py --tc-lambda 1 $R                   # X-Trend-TC λ=1   -> xtrend_sharpe_cpd21_c10_tc1
-python scripts/03_replicate.py --tc-lambda 2 $R                   # X-Trend-TC λ=2   -> xtrend_sharpe_cpd21_c10_tc2
+python scripts/03_replicate.py --tc-lambda 1 $R                   # X-Trend-TC λ=1   -> xtrend_sharpe_cpd21_c20_tc1
+python scripts/03_replicate.py --tc-lambda 2 $R                   # X-Trend-TC λ=2   -> xtrend_sharpe_cpd21_c20_tc2
 # tables and figures
 python scripts/04_extend.py
 python scripts/08_results_table.py --max-steps-per-epoch 300
@@ -220,7 +224,7 @@ realistic trading costs? This follows our project proposal.
   slice's net Sharpe at base costs.
 - **Scoring.** Every model and benchmark pays the same costs. Scenarios: 0.5x, 1x and 2x the
   base costs; uniform 1, 2, 5 and 10 bp; and base costs doubled before 2005. Periods:
-  1995-2023, 2013-2023 and 2018-2023.
+  1995-2023, 2013-2023, 2018-2023 and 2024-2025.
 
 ```bash
 python scripts/04_extend.py                  # after the runs in "Running the full study"
@@ -241,8 +245,7 @@ Runs that haven't finished are skipped. Writes to `results/extension/`:
 - `figures/sharpe_vs_cost.png`: net Sharpe against a uniform cost, 0-10 bp
 - `figures/net_returns.png`: cumulative net returns at base costs
 
-Other extension ideas, not implemented: extending the backtest to 2024-2025 (data is
-already downloaded through 2025), and picking the futures by liquidity at the start of
+Other extension idea, not implemented: picking the futures by liquidity at the start of
 the sample.
 
 ### 5. Watch one model train (Preliminary test run for model training)

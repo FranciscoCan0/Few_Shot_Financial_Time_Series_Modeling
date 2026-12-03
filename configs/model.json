@@ -10,7 +10,7 @@
 
   "context": {
     "method": "cpd",
-    "size": 10,
+    "size": 20,
     "length": 21,
     "anytime_in_training": false
   },
@@ -49,7 +49,7 @@
     "train_start": "1990-01-01",
     "first_test_start": "1995-01-01",
     "test_years": 5,
-    "test_end": "2023-12-31",
+    "test_end": "2025-12-31",
     "vol_target": 0.15,
     "transaction_cost": 0
   },

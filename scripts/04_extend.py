@@ -19,8 +19,10 @@ Runs that have not finished are skipped. Writes to results/extension/:
   tables/net_comparison.csv / .md  base costs, 1995-2023: gross and net Sharpe, return,
                                    drawdown, turnover, share of days long and position
                                    std (to spot a model collapsed to a fixed position),
-                                   cost drag, break-even costs
-  tables/cost_grid.csv             every strategy x cost scenario x period
+                                   cost drag, break-even costs; net Sharpe also for
+                                   2013-2023, 2018-2023 and 2024-2025
+  tables/cost_grid.csv             every strategy x cost scenario x period (1995-2023,
+                                   2013-2023, 2018-2023, 2024-2025)
   tables/break_even.csv            break-even cost multiplier, overall and by asset class
   tables/smoothing_kappa.csv       the kappa picked in each window
   figures/sharpe_vs_cost.png       net Sharpe against a uniform cost, 0-10 bp
@@ -69,7 +71,9 @@ RUNS = [  # (run name, label, model, form)
     (f"xtrend_sharpe_{CTX}_tc2", "X-Trend-TC (λ=2)", "X-Trend", "TC λ=2"),
 ]
 BENCHMARKS = [("long", "Long"), ("tsmom", "TSMOM"), ("macd", "MACD")]
-PERIODS = {"2013-2023": ("2013-01-01", None), "2018-2023": ("2018-01-01", None)}
+PERIODS = {"1995-2023": ("1995-01-01", "2023-12-31"), "2013-2023": ("2013-01-01", "2023-12-31"),
+           "2018-2023": ("2018-01-01", "2023-12-31"), "2024-2025": ("2024-01-01", "2025-12-31")}
+MAIN = PERIODS["1995-2023"]      # the period the headline columns and break-evens use
 KAPPAS = [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0]
 UNIFORM_BP = [1, 2, 5, 10]
 # fixed categorical order (one colour per model in every panel); benchmarks in grays
@@ -165,30 +169,31 @@ def main():
             net = d["gross"] - cost
             table = E.compare({label: net}, PERIODS, vol)
             for (_, period), m in table.iterrows():
-                a, b = (None, None) if period == "all" else PERIODS[period]
+                if period == "all":
+                    continue
+                a, b = PERIODS[period]
                 g, c = d["gross"].loc[a:b], cost.loc[a:b]
                 rows.append({"strategy": label, "model": model, "form": form,
-                             "scenario": scen,
-                             "period": "1995-2023" if period == "all" else period, **m,
+                             "scenario": scen, "period": period, **m,
                              "turnover": d["uniform"].loc[a:b].mean() * 252,
                              "cost_drag": E.cost_drag(g, c, vol)})
     grid = pd.DataFrame(rows)
     grid.to_csv(OUT / "tables" / "cost_grid.csv", index=False)
 
     # headline: base costs, whole sample, with break-even costs
-    ts = daily["TSMOM"]
+    ts = {k: s.loc[MAIN[0]:MAIN[1]] for k, s in daily["TSMOM"].items()}
     head = []
     for label, model, form, pos, col in strategies:
-        d = daily[label]
+        d = {k: s.loc[MAIN[0]:MAIN[1]] for k, s in daily[label].items()}
         z = pos[col]
         g = grid[(grid.strategy == label) & (grid.period == "1995-2023")].set_index("scenario")
-        r18 = grid[(grid.strategy == label) & (grid.period == "2018-2023")
-                   & (grid.scenario == "tiers 1x")].iloc[0]
+        net = grid[(grid.strategy == label) & (grid.scenario == "tiers 1x")].set_index("period")
         head.append({
             "Strategy": label, "Form": form,
             "Gross Sharpe": round(g.loc["gross", "sharpe"], 2),
             "Net Sharpe": round(g.loc["tiers 1x", "sharpe"], 2),
-            "Net Sharpe 2018-2023": round(r18["sharpe"], 2),
+            **{f"Net Sharpe {p}": round(net.loc[p, "sharpe"], 2) for p in PERIODS
+               if p != "1995-2023"},
             "Net annual return": f"{g.loc['tiers 1x', 'annual_return']:.1%}",
             "Max drawdown": f"{g.loc['tiers 1x', 'max_drawdown']:.1%}",
             "Turnover (x/yr)": round(g.loc["tiers 1x", "turnover"], 1),
@@ -221,6 +226,7 @@ def main():
     for label, _, form, pos, col in strategies:
         for tier in ["all", *tiers.unique()]:
             sub = pos if tier == "all" else pos[pos["ticker"].isin(tiers.index[tiers == tier])]
+            sub = sub[sub["next_date"] <= pd.Timestamp(MAIN[1])]
             g = E.portfolio_returns(sub, col, 0.0, vol)
             be.append({"strategy": label, "form": form, "asset_class": tier,
                        "gross_sharpe": E.metrics(g)["sharpe"],
@@ -233,7 +239,7 @@ def main():
     bps = np.linspace(0, 10, 41)
 
     def curve(label):
-        d = daily[label]
+        d = {k: s.loc[MAIN[0]:MAIN[1]] for k, s in daily[label].items()}
         u = d["uniform"].reindex(d["gross"].index, fill_value=0)
         return [E.metrics(d["gross"] - bp / 1e4 * u)["sharpe"] for bp in bps]
 
