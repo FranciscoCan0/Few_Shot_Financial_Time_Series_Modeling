@@ -3,8 +3,12 @@
 Do the X-Trend models still beat the context-free Baseline and Long/TSMOM/MACD once every
 strategy pays realistic trading costs? Every strategy is scored net of the same costs:
   - cost-blind runs:  Baseline, X-Trend, X-Trend-G, X-Trend-Q (03_replicate.py)
-  - cost-aware runs:  Baseline-TC and X-Trend-TC, lambda 1 and 2 (03_replicate.py
-                      --tc-lambda 1 / 2), trained on the Sharpe loss net of costs (Eq. 4)
+  - cost-aware runs:  Baseline-TC and X-Trend-TC at each lambda in LAMBDAS (03_replicate.py
+                      --tc-lambda 1 / 2 / 3 / 5 / 10), trained on the Sharpe loss net of
+                      costs (Eq. 4)
+  - lambda on val:    per model, the cost-aware run whose lambda gives the best net Sharpe
+                      at base costs on each window's validation slice (like kappa below),
+                      so lambda is never picked on the test period
   - smoothing control: each cost-blind model traded more slowly,
                       z^s_t = (1 - kappa) z^s_{t-1} + kappa z_t, with kappa picked per
                       window on the validation slice's net Sharpe at base costs
@@ -14,6 +18,8 @@ turnover sigma_tgt |z_t / sigma_t - z_{t-1} / sigma_{t-1}| (Eq. 3, 5).
 
     python scripts/04_extend.py                  # after the runs above have finished
     python scripts/04_extend.py --suffix _quick  # on the --quick runs (a test)
+    python scripts/04_extend.py --blind-ctx cpd21_c10   # cost-blind X-Trend runs from the
+                                                        # 10-context runs (default: model.json)
 
 Runs that have not finished are skipped. Writes to results/extension/:
   tables/net_comparison.csv / .md  base costs, 1995-2023: gross and net Sharpe, return,
@@ -25,8 +31,10 @@ Runs that have not finished are skipped. Writes to results/extension/:
                                    2013-2023, 2018-2023, 2024-2025)
   tables/break_even.csv            break-even cost multiplier, overall and by asset class
   tables/smoothing_kappa.csv       the kappa picked in each window
+  tables/lambda_choice.csv         the lambda picked on validation in each window
   figures/sharpe_vs_cost.png       net Sharpe against a uniform cost, 0-10 bp
   figures/net_returns.png          cumulative net returns at base costs
+  figures/lambda_sensitivity.png   net Sharpe and share of days long against lambda
 """
 import argparse
 import json
@@ -60,16 +68,23 @@ def _context_tag():
 
 
 CTX = _context_tag()
-RUNS = [  # (run name, label, model, form)
-    ("baseline_sharpe", "Baseline", "Baseline", "cost-blind"),
-    (f"xtrend_sharpe_{CTX}", "X-Trend", "X-Trend", "cost-blind"),
-    (f"xtrend_gauss_{CTX}", "X-Trend-G", "X-Trend-G", "cost-blind"),
-    (f"xtrend_qre_{CTX}", "X-Trend-Q", "X-Trend-Q", "cost-blind"),
-    ("baseline_sharpe_tc1", "Baseline-TC (λ=1)", "Baseline", "TC λ=1"),
-    ("baseline_sharpe_tc2", "Baseline-TC (λ=2)", "Baseline", "TC λ=2"),
-    (f"xtrend_sharpe_{CTX}_tc1", "X-Trend-TC (λ=1)", "X-Trend", "TC λ=1"),
-    (f"xtrend_sharpe_{CTX}_tc2", "X-Trend-TC (λ=2)", "X-Trend", "TC λ=2"),
-]
+LAMBDAS = [1, 2, 3, 5, 10]       # cost-aware runs looked for (03_replicate.py --tc-lambda)
+VAL_FORM = "TC λ on val"
+
+
+def runs(blind_ctx=CTX):
+    """(run name, label, model, form, lambda) for every run 04 looks for. The cost-blind
+    X-Trend runs can come from another context set (blind_ctx) than the cost-aware ones."""
+    out = [("baseline_sharpe", "Baseline", "Baseline", "cost-blind", None),
+           (f"xtrend_sharpe_{blind_ctx}", "X-Trend", "X-Trend", "cost-blind", None),
+           (f"xtrend_gauss_{blind_ctx}", "X-Trend-G", "X-Trend-G", "cost-blind", None),
+           (f"xtrend_qre_{blind_ctx}", "X-Trend-Q", "X-Trend-Q", "cost-blind", None)]
+    for model, prefix in [("Baseline", "baseline_sharpe"), ("X-Trend", f"xtrend_sharpe_{CTX}")]:
+        out += [(f"{prefix}_tc{lam:g}", f"{model}-TC (λ={lam:g})", model, f"TC λ={lam:g}", lam)
+                for lam in LAMBDAS]
+    return out
+
+
 BENCHMARKS = [("long", "Long"), ("tsmom", "TSMOM"), ("macd", "MACD")]
 PERIODS = {"1995-2023": ("1995-01-01", "2023-12-31"), "2013-2023": ("2013-01-01", "2023-12-31"),
            "2018-2023": ("2018-01-01", "2023-12-31"), "2024-2025": ("2024-01-01", "2025-12-31")}
@@ -104,6 +119,19 @@ def pick_kappa(val, cost):
     return best
 
 
+def pick_lambda(val_by_lambda, cost):
+    """Per window, the lambda whose validation predictions give the best net Sharpe at
+    `cost` (the base costs: what trading actually pays, whatever lambda was trained with)."""
+    windows = set.intersection(*(set(v["test_start"]) for v in val_by_lambda.values()))
+    best = {}
+    for window in sorted(windows):
+        sharpe = {lam: E.metrics(E.portfolio_returns(v[v["test_start"] == window],
+                                                     cost=cost))["sharpe"]
+                  for lam, v in val_by_lambda.items()}
+        best[window] = max(sharpe, key=lambda k: -np.inf if pd.isna(sharpe[k]) else sharpe[k])
+    return best
+
+
 def to_markdown(df):
     cols = list(df.columns)
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
@@ -114,6 +142,9 @@ def to_markdown(df):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--suffix", default="", help="run name suffix, e.g. _quick")
+    p.add_argument("--blind-ctx", default=CTX,
+                   help=f"context tag of the cost-blind X-Trend runs (default {CTX}, from "
+                        "model.json); e.g. cpd21_c10 to use the 10-context runs")
     args = p.parse_args()
 
     cfg = features.load_config()
@@ -127,8 +158,8 @@ def main():
         (OUT / d).mkdir(parents=True, exist_ok=True)
 
     # every strategy as (label, model, form, positions, column)
-    strategies, kappas = [], []
-    for run, label, model, form in RUNS:
+    strategies, kappas, tc = [], [], {}       # tc: model -> {lambda: (test, val)}
+    for run, label, model, form, lam in runs(args.blind_ctx):
         path = TABLES_IN / f"{run}{args.suffix}_predictions.parquet"
         if not path.exists():
             print(f"skipping {label}: {path.relative_to(ROOT)} not found (run not finished)")
@@ -136,6 +167,8 @@ def main():
         pred = pd.read_parquet(path)
         strategies.append((label, model, form, pred, "position"))
         val_path = TABLES_IN / f"{run}{args.suffix}_val_predictions.parquet"
+        if lam is not None and val_path.exists():
+            tc.setdefault(model, {})[lam] = (pred, pd.read_parquet(val_path))
         if form == "cost-blind":
             if not val_path.exists():
                 print(f"no smoothing control for {label}: {val_path.name} not found")
@@ -144,9 +177,23 @@ def main():
             kappas += [{"model": label, "test_start": w, "kappa": v} for w, v in k.items()]
             strategies.append((f"{label} (smoothed)", model, "smoothed", smooth(pred, k),
                                "position"))
+    # lambda chosen on validation: per window, the test positions of the best lambda there
+    lam_rows = []
+    for model, by_lam in tc.items():
+        if len(by_lam) < 2:
+            continue
+        choice = pick_lambda({lam: v for lam, (_, v) in by_lam.items()}, base)
+        pos = pd.concat([by_lam[lam][0][by_lam[lam][0]["test_start"] == w]
+                         for w, lam in choice.items()], ignore_index=True)
+        strategies.append((f"{model}-TC (λ on val)", model, VAL_FORM, pos, "position"))
+        lam_rows += [{"model": model, "test_start": w, "lambda": lam,
+                      "lambdas_tried": " ".join(f"{x:g}" for x in sorted(by_lam))}
+                     for w, lam in choice.items()]
     if not strategies:
         raise SystemExit("no finished runs found: run 03_replicate.py first")
-    bench = E.benchmark_positions(arrays, strategies[0][3]["row"].to_numpy())
+    # benchmarks on every row any run trades (runs may cover different test periods)
+    rows_all = np.unique(np.concatenate([s[3]["row"].to_numpy() for s in strategies]))
+    bench = E.benchmark_positions(arrays, rows_all)
     strategies += [(label, label, "benchmark", bench, col) for col, label in BENCHMARKS]
 
     # daily gross return and daily costs per unit of each cost scale; net = gross - k * cost
@@ -217,9 +264,11 @@ def main():
             f"the same costs (0 = already below at zero cost). Share long / position std: a model "
             f"that is long (or short) on ~every day with little variation has collapsed to a "
             f"fixed position, i.e. it is the Long benchmark (or its mirror).\n")
-    (OUT / "tables" / "net_comparison.md").write_text(to_markdown(head) + note)
+    (OUT / "tables" / "net_comparison.md").write_text(to_markdown(head) + note, encoding="utf-8")
     if kappas:
         pd.DataFrame(kappas).to_csv(OUT / "tables" / "smoothing_kappa.csv", index=False)
+    if lam_rows:
+        pd.DataFrame(lam_rows).to_csv(OUT / "tables" / "lambda_choice.csv", index=False)
 
     # break-even by asset class (each class as its own equal-weighted portfolio)
     be = []
@@ -243,12 +292,17 @@ def main():
         u = d["uniform"].reindex(d["gross"].index, fill_value=0)
         return [E.metrics(d["gross"] - bp / 1e4 * u)["sharpe"] for bp in bps]
 
-    forms = [f for f in ["cost-blind", "TC λ=1", "TC λ=2", "smoothed"]
+    forms = [f for f in ["cost-blind", *[f"TC λ={lam:g}" for lam in LAMBDAS], VAL_FORM,
+                         "smoothed"]
              if any(s[2] == f for s in strategies)]
-    fig, axes = plt.subplots(1, len(forms), figsize=(4.2 * len(forms), 4), sharey=True,
+    ncols = min(4, len(forms))
+    nrows = -(-len(forms) // ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(4.2 * ncols, 4 * nrows), sharey=True,
                              squeeze=False)
     bench_style = {"Long": ":", "TSMOM": "--", "MACD": "-."}
-    for ax, form in zip(axes[0], forms):
+    for ax in axes.flat[len(forms):]:
+        ax.set_visible(False)
+    for ax, form in zip(axes.flat, forms):
         for label, model, f, _, _ in strategies:
             if f == form:
                 ax.plot(bps, curve(label), color=COLORS[model], lw=2, label=label)
@@ -260,7 +314,8 @@ def main():
         ax.set_xlabel("one-way cost, every asset (bp)")
         ax.grid(alpha=0.3)
         ax.legend(fontsize=7, loc="lower left")
-    axes[0][0].set_ylabel("net Sharpe 1995-2023")
+    for row in axes:
+        row[0].set_ylabel("net Sharpe 1995-2023")
     fig.suptitle("Net Sharpe ratio against trading cost")
     fig.tight_layout()
     fig.savefig(OUT / "figures" / "sharpe_vs_cost.png", dpi=120)
@@ -274,6 +329,40 @@ def main():
     fig = P.plot_performance(net, title="Net of base costs",
                              path=OUT / "figures" / "net_returns.png")
     plt.close(fig)
+
+    # figure 3: net Sharpe (base costs, 1995-2023) and share of days long against lambda
+    by = head.set_index("Strategy")
+    lam_models = [m for m in ["X-Trend", "Baseline"]
+                  if any(f"{m}-TC (λ={lam:g})" in by.index for lam in LAMBDAS)]
+    if lam_models:
+        fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 4))
+        for m in lam_models:
+            lams = [lam for lam in LAMBDAS if f"{m}-TC (λ={lam:g})" in by.index]
+            rows_m = by.loc[[f"{m}-TC (λ={lam:g})" for lam in lams]]
+            a1.plot(lams, rows_m["Net Sharpe"], "o-", color=COLORS[m], lw=2, label=f"{m}-TC")
+            a2.plot(lams, rows_m["Share long"], "o-", color=COLORS[m], lw=2, label=f"{m}-TC")
+            if f"{m}-TC (λ on val)" in by.index:
+                a1.axhline(by.loc[f"{m}-TC (λ on val)", "Net Sharpe"], color=COLORS[m], lw=1,
+                           ls="--", label=f"{m}-TC, λ on val")
+            if m in by.index:
+                a1.axhline(by.loc[m, "Net Sharpe"], color=COLORS[m], lw=1, ls=":",
+                           label=f"{m} (cost-blind)")
+        for b in ["Long", "TSMOM"]:
+            a1.axhline(by.loc[b, "Net Sharpe"], color=COLORS[b], lw=1.2,
+                       ls=bench_style[b], label=b)
+        a2.axhline(1.0, color=COLORS["Long"], lw=1.2, ls=":", label="Long (always long)")
+        for ax, yl in [(a1, "net Sharpe 1995-2023 (base costs)"), (a2, "share of days long")]:
+            ax.set_xscale("log")
+            ax.set_xticks(LAMBDAS)
+            ax.set_xticklabels([f"{lam:g}" for lam in LAMBDAS])
+            ax.set_xlabel("λ (weight of the cost penalty in training)")
+            ax.set_ylabel(yl)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=7)
+        fig.suptitle("Cost-aware training: effect of λ")
+        fig.tight_layout()
+        fig.savefig(OUT / "figures" / "lambda_sensitivity.png", dpi=120)
+        plt.close(fig)
 
     print(head.to_string(index=False))
     print(f"\nsaved {OUT.relative_to(ROOT)}/tables and figures")

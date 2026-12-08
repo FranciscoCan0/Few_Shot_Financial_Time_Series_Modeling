@@ -1,26 +1,39 @@
 <#
-Retrain all 8 X-Trend replication variants one after another.
+Train the cost-aware variants (X-Trend-TC and Baseline-TC) at lambda = 1, 2, 3, 5, 10,
+one after another. The cost-blind replication runs are NOT retrained or overwritten.
 
 Put this file in the repo root (next to README.md) and run, from that folder:
     powershell -ExecutionPolicy Bypass -File .\run_all_variants.ps1
 
 What it does:
   1. Checks the venv, the data arrays, and that PyTorch can see the GPU.
-  2. Copies results\replication to results\replication_backup_<timestamp> (skip with -NoBackup).
-  3. Runs the 8 variants in order (lambda=1 first). Each one logs to logs\NN_<run>.log.
+  2. Copies results\replication and results\extension to *_backup_<timestamp> folders
+     (skip with -NoBackup).
+  3. Runs the 10 variants in order, in X-Trend-TC / Baseline-TC pairs per lambda (lambda=2,
+     the current best, first), so stopping early still leaves complete pairs. Each one logs
+     to logs\NN_<run>.log and saves its results as soon as it finishes.
      If a variant crashes, it is marked FAILED and the next one starts.
   4. Writes start/end/duration of every variant to logs\run_all_summary.log.
 
-Every variant: --seeds 3 --search-iterations 2 --max-steps-per-epoch 300 --device cuda
-  = 6 models per window, best of 2 per seed by validation loss, 3-model ensemble.
+Settings (context size, backtest end) come from configs\model.json: 20 CPD contexts,
+backtest through 2025, so X-Trend runs are named xtrend_sharpe_cpd21_c20_tc<lambda>.
+Baseline-TC runs are named baseline_sharpe_tc<lambda> and replace the Dec 2 versions
+(backed up first, and in git).
+
+Default: --seeds 10 --search-iterations 2 --max-steps-per-epoch 300 --device cuda
+  = 20 models per window, best of 2 per seed by validation loss, 10-model ensemble
+  (the paper's ensemble size).
 
 Options:
+  -Seeds 3 -SearchIterations 2   the smaller budget (Dec 2 run: 17.6 h for 8 variants)
   -StartAt 3              resume from variant 3 (after a reboot or Ctrl+C)
   -Skip 6                 leave out variant 6 (e.g. -Skip 6,8)
   -MaxStepsPerEpoch 0     no cap (paper setting; MUCH slower, not what the timing assumes)
-  -NoBackup               don't copy results\replication first
+  -NoBackup               don't back up the results folders first
 #>
 param(
+    [int]$Seeds = 10,
+    [int]$SearchIterations = 2,
     [int]$StartAt = 1,
     [int[]]$Skip = @(),
     [int]$MaxStepsPerEpoch = 300,
@@ -30,19 +43,14 @@ param(
 $ErrorActionPreference = "Continue"
 Set-Location -Path $PSScriptRoot
 
-# --- the 8 variants, in run order (lambda=1 first). Last = first to drop. ---------------
-$Variants = @(
-    @{ Name = "xtrend_sharpe_cpd21_c20_tc1"; Args = "--tc-lambda 1" },                 # X-Trend-TC  l=1
-    @{ Name = "baseline_sharpe_tc1";         Args = "--model baseline --tc-lambda 1" }, # Baseline-TC l=1
-    @{ Name = "xtrend_sharpe_cpd21_c20";     Args = "" },                               # X-Trend
-    @{ Name = "baseline_sharpe";             Args = "--model baseline" },               # Baseline
-    @{ Name = "xtrend_qre_cpd21_c20";        Args = "--loss qre" },                     # X-Trend-Q
-    @{ Name = "xtrend_gauss_cpd21_c20";      Args = "--loss gauss" },                   # X-Trend-G
-    @{ Name = "xtrend_sharpe_cpd21_c20_tc2"; Args = "--tc-lambda 2" },                 # X-Trend-TC  l=2
-    @{ Name = "baseline_sharpe_tc2";         Args = "--model baseline --tc-lambda 2" }  # Baseline-TC l=2
-)
+# --- the 10 variants: X-Trend-TC / Baseline-TC pairs, lambda 2 first, 10 last -----------
+$Variants = @()
+foreach ($lam in 2, 5, 3, 1, 10) {
+    $Variants += @{ Name = "xtrend_sharpe_cpd21_c20_tc$lam"; Args = "--tc-lambda $lam" }
+    $Variants += @{ Name = "baseline_sharpe_tc$lam";         Args = "--model baseline --tc-lambda $lam" }
+}
 
-$Common = "--seeds 3 --search-iterations 2 --device cuda"
+$Common = "--seeds $Seeds --search-iterations $SearchIterations --device cuda"
 if ($MaxStepsPerEpoch -gt 0) { $Common += " --max-steps-per-epoch $MaxStepsPerEpoch" }
 
 $Python  = ".venv\Scripts\python.exe"
@@ -84,6 +92,11 @@ if (-not $NoBackup -and (Test-Path "results\replication")) {
     }
     Write-Summary "backup: $src files copied to $Backup"
 }
+if (-not $NoBackup -and (Test-Path "results\extension")) {
+    $ExtBackup = "results\extension_backup_{0}" -f (Get-Date -Format "yyyyMMdd_HHmmss")
+    Copy-Item -Path "results\extension" -Destination $ExtBackup -Recurse -ErrorAction Stop
+    Write-Summary "backup: results\extension copied to $ExtBackup"
+}
 
 # --- keep Windows awake while this script runs (on top of the power settings) -------------
 Add-Type -Namespace Win32 -Name Power -MemberDefinition @"
@@ -99,7 +112,7 @@ for ($i = 0; $i -lt $Variants.Count; $i++) {
     $n = $i + 1
     $v = $Variants[$i]
     if ($n -lt $StartAt -or $Skip -contains $n) {
-        Write-Summary ("[{0}/8] {1}: skipped" -f $n, $v.Name)
+        Write-Summary ("[{0}/{2}] {1}: skipped" -f $n, $v.Name, $Variants.Count)
         continue
     }
 
@@ -107,7 +120,7 @@ for ($i = 0; $i -lt $Variants.Count; $i++) {
     if (Test-Path $log) { Move-Item -Force $log ($log -replace "\.log$", ".old.log") }
 
     $cmdArgs = ("scripts\03_replicate.py {0} {1}" -f $v.Args, $Common).Trim()
-    Write-Summary ("[{0}/8] {1}: START  ({2})" -f $n, $v.Name, $cmdArgs)
+    Write-Summary ("[{0}/{3}] {1}: START  ({2})" -f $n, $v.Name, $cmdArgs, $Variants.Count)
     $t0 = Get-Date
 
     # cmd /c gives one plain-text log with stdout + stderr (relative paths, so no quoting issues)
@@ -116,11 +129,11 @@ for ($i = 0; $i -lt $Variants.Count; $i++) {
 
     $hours = ((Get-Date) - $t0).TotalHours
     $status = if ($code -eq 0) { "OK" } else { "FAILED (exit $code)" }
-    Write-Summary ("[{0}/8] {1}: {2}  {3:N2} h  log: {4}" -f $n, $v.Name, $status, $hours, $log)
+    Write-Summary ("[{0}/{5}] {1}: {2}  {3:N2} h  log: {4}" -f $n, $v.Name, $status, $hours, $log, $Variants.Count)
     $results += [pscustomobject]@{ N = $n; Run = $v.Name; Status = $status; Hours = [math]::Round($hours, 2) }
 }
 
 [Win32.Power]::SetThreadExecutionState([uint32]"0x80000000") | Out-Null   # allow sleep again
 Write-Summary "=== run finished ==="
 $results | Format-Table -AutoSize | Out-String | Tee-Object -FilePath $Summary -Append
-Write-Host "Next: python scripts\04_extend.py  and  python scripts\08_results_table.py --max-steps-per-epoch $MaxStepsPerEpoch"
+Write-Host "Next: python scripts\04_extend.py --blind-ctx cpd21_c10   (run it any time; unfinished runs are skipped)"
